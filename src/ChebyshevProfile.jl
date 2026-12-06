@@ -8,6 +8,8 @@ cubic baseline).
 """
 const NMODES = 8
 
+const GK = 0.5    # γ/κ in λ-units (λ = √(κ/2γ))
+
 # ---------------------------------------------------------------------------
 # Chebyshev basis
 # ---------------------------------------------------------------------------
@@ -268,4 +270,138 @@ function solve_profile(ρ, R, H, c0;
     @debug "solve_profile converged" ρ R H E_exact E_gl reldiff ngl Optim.iterations(res) Optim.converged(res)
 
     return (E = E_exact, c = c)
+end
+
+# ---------------------------------------------------------------------------
+# Parametric (t) quantities from coefficients + geometry
+# ---------------------------------------------------------------------------
+# r(t) = ρ + (R-ρ)t²  ⇒  rt = 2(R-ρ)t,  rtt = 2(R-ρ),  rttt = 0.
+# z,zt,ztt from profile_z; zttt by ForwardDiff of ztt (exact).
+
+"""
+    _parametric(t, c, ρ, R, H) -> (r, rt, rtt, rttt, z, zt, ztt, zttt)
+
+Parametric `t`-quantities assembled from `profile_z` and the analytic radial
+map. `zttt` is `ForwardDiff` of the second derivative returned by `profile_z`.
+"""
+function _parametric(t, c, ρ, R, H)
+    h0 = H / 2
+    z, zt, ztt = profile_z(t, c, h0)
+    zttt = derivative(τ -> profile_z(τ, c, h0)[3], t)
+    r    = ρ + (R - ρ) * t^2
+    rt   = 2 * (R - ρ) * t
+    rtt  = 2 * (R - ρ)
+    rttt = zero(rtt)
+    return (r, rt, rtt, rttt, z, zt, ztt, zttt)
+end
+
+# ---------------------------------------------------------------------------
+# Geometry at a point: curvature J, its arclength derivative J', and the
+# arclength meridional curvature dφ/ds, plus sinφ, cosφ, r.
+# ---------------------------------------------------------------------------
+
+"""
+    _geom_at(t, c, ρ, R, H) -> (r, sinφ, cosφ, dφ, J, Jp)
+
+Geometric quantities at `t`, converting the parametric (`t`) derivatives to
+arclength (`s`) via `d/ds = (1/speed)·d/dt`:
+
+- `speed = √(rt²+zt²)`,  `cosφ = rt/speed`,  `sinφ = zt/speed`
+- `dφ ≡ dφ/ds = (rt·ztt − zt·rtt)/speed³`   (signed meridional curvature c₁)
+- `J ≡ c₁ + c₂ = dφ + sinφ/r`               (total curvature, = 2H)
+- `Jp ≡ dJ/ds`, obtained by applying `(1/speed)·d/dt` to `J`.
+
+These are exactly the quantities the gradient formulas consume.
+"""
+function _geom_at(t, c, ρ, R, H)
+    r, rt, rtt, rttt, z, zt, ztt, zttt = _parametric(t, c, ρ, R, H)
+
+    speed = sqrt(rt^2 + zt^2)
+    cosφ  = rt / speed
+    sinφ  = zt / speed
+
+    sp_t  = (rt*rtt + zt*ztt) / speed                  # d(speed)/dt
+
+    num   = rt*ztt - zt*rtt                            # numerator of dφ/ds
+    num_t = rt*zttt - zt*rttt                          # d(num)/dt  (rtt·ztt cancel)
+    g     = num / speed^3                              # dφ/ds  (= c₁)
+    g_t   = (num_t*speed^3 - num*3*speed^2*sp_t) / speed^6
+    dφ    = g
+
+    J       = dφ + sinφ / r
+    sinφ_t  = (ztt*speed - zt*sp_t) / speed^2          # d(sinφ)/dt
+    term2_t = (sinφ_t*r - sinφ*rt) / r^2               # d(sinφ/r)/dt
+    J_t     = g_t + term2_t
+    Jp      = J_t / speed                              # dJ/ds
+
+    return (r=r, sinφ=sinφ, cosφ=cosφ, dφ=dφ, J=J, Jp=Jp)
+end
+
+# ---------------------------------------------------------------------------
+# Gradient components (λ-convention, gk=1/2, κ-units, full pore)
+# ---------------------------------------------------------------------------
+# Axial force (conserved), from forces_summary with m→J:
+#   f_z = 2π[ gk·κ·r·sinφ + κ·B ]
+#   B = ½ r J² sinφ − r J dφ sinφ − r (dφ)' cosφ − dφ cos²φ + sinφ cos²φ/r
+# where (dφ)' = d²φ/ds². Since J = dφ + sinφ/r, (dφ)' = J' − d(sinφ/r)/ds.
+# We instead express B using the quantities _geom_at returns by substituting
+# (dφ)' = Jp − [ (cosφ·dφ)/r − sinφ·cosφ/r² ]:
+#   d(sinφ/r)/ds = (cosφ·dφ)/r − sinφ·cosφ/r²   (chain rule, dr/ds=cosφ)
+#
+# Radial stress (not conserved), from forces_summary with m→J:
+#   η = gk·κ·r·cosφ + κ[ ½ r J² cosφ − r J dφ cosφ + r J' sinφ ]
+#   ∂F/∂ρ = −2π η|_neck ;   ∂F/∂R = +2π η|_base (sign via FD)
+
+"""
+    dF_dH(c, ρ, R, H; κ=1.0, t=0.5) -> ∂F/∂H
+
+Axial force `∂F/∂H` (full pore, κ-units), evaluated at a single interior point
+`t` (default `0.5`). Conserved, so any interior `t` gives the same value for a
+converged shape; `t` is exposed for cross-checks. See [`dF_dH_conservation`](@ref).
+"""
+function dF_dH(c, ρ, R, H; κ=1.0, t=0.5)
+    r, sinφ, cosφ, dφ, J, Jp = _geom_at(t, c, ρ, R, H)
+    ddφ = Jp - (cosφ*dφ)/r + sinφ*cosφ/r^2             # d²φ/ds²
+    B = 0.5*r*J^2*sinφ - r*J*dφ*sinφ - r*ddφ*cosφ - dφ*cosφ^2 + sinφ*cosφ^2/r
+    return 2π * κ * (GK*r*sinφ + B)
+end
+
+"""
+    dF_drho(c, ρ, R, H; κ=1.0) -> ∂F/∂ρ
+
+Radial force at the NECK (`t=0`). `∂F/∂ρ = −2π η_neck` (full pore, κ-units). At
+the neck φ=π/2 (cosφ=0) ⇒ `η_neck = κ r J'`. (Per-radius; `∂F/∂Dpore = ½·∂F/∂ρ`.)
+"""
+function dF_drho(c, ρ, R, H; κ=1.0)
+    r, sinφ, cosφ, dφ, J, Jp = _geom_at(0.0, c, ρ, R, H)
+    η = GK*κ*r*cosφ + κ*(0.5*r*J^2*cosφ - r*J*dφ*cosφ + r*Jp*sinφ)
+    return -2π * η
+end
+
+"""
+    dF_dR(c, ρ, R, H; κ=1.0) -> ∂F/∂R
+
+Radial force at the BASE/hoop (`t=1`), multiplier of the `r=R` constraint. At a
+clamped base φ=0 (sinφ=0) ⇒ `η_base = gk·κ·R + κ(½ R J² − R J dφ)`. Returns
+`+2π η_base` (full pore, κ-units).
+
+**Sign provisional** — the project only derived the neck case. Confirm against
+[`test_dF_dR`](@ref); flip if FD disagrees.
+"""
+function dF_dR(c, ρ, R, H; κ=1.0)
+    r, sinφ, cosφ, dφ, J, Jp = _geom_at(1.0, c, ρ, R, H)
+    η = GK*κ*r*cosφ + κ*(0.5*r*J^2*cosφ - r*J*dφ*cosφ + r*Jp*sinφ)
+    return 2π * η
+end
+
+"""
+    grad_F(c, ρ, R, H; κ=1.0) -> (dρ, dR, dH)
+
+Full level-3 gradient `∇F(ρ,R,H)` from one converged shape `c`:
+`(∂F/∂ρ, ∂F/∂R, ∂F/∂H)`, full pore, κ-units.
+"""
+function grad_F(c, ρ, R, H; κ=1.0)
+    return (dρ = dF_drho(c, ρ, R, H; κ=κ),
+            dR = dF_dR(c, ρ, R, H;  κ=κ),
+            dH = dF_dH(c, ρ, R, H;  κ=κ))
 end
